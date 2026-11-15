@@ -16,7 +16,7 @@ from .dialogs import JobDialog, confirm, confirm_risk, notify
 from .welcome import Tour, WelcomeWizard
 from .pages import (BookPage, CameraPage, DisplayPage, FixesPage, LinksPage, OverviewPage, PenPage, PerformancePage,
                     PowerPage, TestPage)
-from .widgets import (Banner, Card, ChoiceGroup, Pill, Row, SliderRow, Sparkline, Toggle, button, label, separator)
+from .widgets import button, label, separator
 
 POLL_MS = 2500
 

@@ -5,14 +5,14 @@ import subprocess
 from pathlib import Path
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import (QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QScrollArea,
+from PyQt6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QScrollArea,
                              QVBoxLayout, QWidget)
 
 from .. import fixes as fixes_mod
 from ..fixes.base import Ctx
 from ..device import Device
 from ..pkg import community, distro as dist
-from .dialogs import JobDialog, confirm, confirm_risk, notify
+from .dialogs import confirm, confirm_risk, notify
 from . import prefs
 from .. import handson as hands
 from .widgets import (Banner, Card, ChoiceGroup, Pill, Row, SliderRow, Sparkline, Toggle, button, label, separator,

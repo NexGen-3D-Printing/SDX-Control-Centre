@@ -1,6 +1,7 @@
 """Things the service does by itself, only when the user turned them on.
 
-AutoProfile: pick a performance profile for each power source.
+AutoProfile: pick a performance profile for each power source, and optionally apply a
+matching power-profile bundle (fan / turbo / limits / GPU / cores) when it switches.
 KbdTimeout: switch the keyboard backlight off after you stop typing, and back on when you return.
 Both are inactive until configured; "System" means they are off and the app does nothing.
 """
@@ -26,9 +27,35 @@ def on_ac() -> bool | None:
     return False if seen else None
 
 
+class PowerAuto:
+    """Apply the assigned power-profile bundle when the power source changes.
+
+    The assignment (battery/ac profile keys + auto flag) lives in the power_profiles
+    manager; this only decides WHEN to apply the active bundle. Inactive until enabled.
+    """
+
+    def __init__(self, manager, ac_fn: Callable[[], bool | None] = on_ac):
+        self.mgr, self.ac_fn = manager, ac_fn
+        self._last: bool | None = None
+
+    def tick(self) -> None:
+        if not self.mgr.auto:
+            self._last = None
+            return
+        ac = self.ac_fn()
+        if ac is None or ac == self._last:
+            return
+        self._last = ac
+        try:
+            self.mgr.apply_active(platform_fn=perf.set_profile)
+        except Exception:  # noqa: BLE001 - a failing automation must never take the service down
+            self._last = None
+
+
 class AutoProfile:
-    def __init__(self, settings, ac_fn: Callable[[], bool | None] = on_ac):
+    def __init__(self, settings, ac_fn: Callable[[], bool | None] = on_ac, on_switch=None):
         self.settings, self.ac_fn = settings, ac_fn
+        self.on_switch = on_switch      # optional callback(profile_id) applied after the platform switch
         self._last: bool | None = None
 
     def config(self) -> dict | None:
@@ -63,6 +90,12 @@ class AutoProfile:
                 perf.set_profile(want)
             except Exception:  # noqa: BLE001 - e.g. profile not offered on this kernel; try again at next change
                 self._last = None
+                return
+            if self.on_switch:
+                try:
+                    self.on_switch(want)
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 class KbdTimeout:

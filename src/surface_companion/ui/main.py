@@ -15,7 +15,7 @@ from ..pkg import community, nvidia as nvidia_mod
 from .dialogs import JobDialog, confirm, confirm_risk, notify
 from .welcome import Tour, WelcomeWizard
 from .pages import (BookPage, CameraPage, DisplayPage, FixesPage, LinksPage, OverviewPage, PenPage, PerformancePage,
-                    PowerPage, TestPage)
+                    PowerPage, PowerProfilesPage, TestPage)
 from .widgets import button, label, separator
 
 POLL_MS = 2500
@@ -60,7 +60,8 @@ class MainWindow(QMainWindow):
         specs = [("overview", "home", OverviewPage), ("display", "display", DisplayPage),
                  ("performance", "performance", PerformancePage), ("sleep", "sleep", PowerPage),
                  ("book", "book", BookPage), ("pen", "pen", PenPage), ("camera", "camera", CameraPage),
-                 ("fixes", "fixes", FixesPage), ("links", "link", LinksPage), ("test", "test", TestPage)]
+                 ("fixes", "fixes", FixesPage), ("links", "link", LinksPage), ("test", "test", TestPage),
+                 ("power", "battery", PowerProfilesPage)]
         self.icon_names = {}
         for key, icon, cls in specs:
             page = cls(self)

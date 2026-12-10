@@ -4,9 +4,9 @@ import re
 import subprocess
 from pathlib import Path
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QScrollArea,
-                             QVBoxLayout, QWidget)
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtWidgets import (QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QScrollArea,
+                             QSpinBox, QVBoxLayout, QWidget)
 
 from .. import fixes as fixes_mod
 from ..fixes.base import Ctx
@@ -772,6 +772,334 @@ LID = [("suspend", "Sleep"), ("ignore", "Do nothing"), ("lock", "Lock the screen
        ("poweroff", "Shut down")]
 SLEEP_NAMES = {"s2idle": "Modern standby (recommended)", "deep": "Deep sleep (S3)", "shallow": "Shallow",
                "platform": "Platform"}
+
+
+_FAN_MODES = [("auto", "Auto (EC controls)"), ("off", "Off (fan stopped)"), ("normal", "Normal"),
+              ("quiet", "Quiet"), ("balanced", "Balanced"), ("performance", "Performance")]
+_TURBO = [(None, "Leave alone"), (True, "On"), (False, "Off")]
+_GOVS = [(None, "Leave alone"), ("powersave", "powersave"), ("schedutil", "schedutil"), ("performance", "performance")]
+_CORES = [("all", "All cores"), ("p", "P-cores only"), ("e", "E-cores only"), ("custom", "Custom…")]
+
+
+class _ProfileCard(Card):
+    """One editable power-profile bundle."""
+
+    def __init__(self, page, key, profile):
+        super().__init__(profile.get("label", key), "")
+        self.page, self.key = page, key
+        self.w = {}
+        self._loading = False
+        self._title = self.lay.itemAt(0).widget() if self.lay.count() else None
+        self.summary = label("", "muted")
+        self.add(self.summary)
+
+        fan = QComboBox()
+        for val, txt in _FAN_MODES:
+            fan.addItem(txt, val)
+        fan.activated.connect(lambda i, k=key: page.commit(k, "fan_mode", fan.itemData(i)))
+        self.add(Row("Fan", "How the fan is driven for this profile.", fan))
+        self.w["fan_mode"] = fan
+
+        turbo = QComboBox()
+        for val, txt in _TURBO:
+            turbo.addItem(txt, val)
+        turbo.activated.connect(lambda i, k=key: page.commit(k, "turbo", turbo.itemData(i)))
+        self.add(Row("Turbo boost", "intel_pstate turbo on/off, or leave the system default.", turbo))
+        self.w["turbo"] = turbo
+
+        pl1 = QSpinBox(); pl1.setRange(0, 60); pl1.setSuffix(" W"); pl1.setSpecialValueText("leave alone")
+        pl1.valueChanged.connect(lambda v, k=key: page.queue(k, "pl1_w", v or None))
+        self.add(Row("Power limit PL1", "Long (sustained) power limit in watts. 0 = leave alone.", pl1))
+        self.w["pl1_w"] = pl1
+
+        pl2 = QSpinBox(); pl2.setRange(0, 60); pl2.setSuffix(" W"); pl2.setSpecialValueText("leave alone")
+        pl2.valueChanged.connect(lambda v, k=key: page.queue(k, "pl2_w", v or None))
+        self.add(Row("Power limit PL2", "Short (burst) power limit in watts. 0 = leave alone.", pl2))
+        self.w["pl2_w"] = pl2
+
+        gpu = QSpinBox(); gpu.setRange(0, 1600); gpu.setSingleStep(50); gpu.setSuffix(" MHz")
+        gpu.setSpecialValueText("unlimited")
+        gpu.valueChanged.connect(lambda v, k=key: page.queue(k, "gpu_max_mhz", v or None))
+        self.add(Row("GPU max clock", "Cap the iGPU (i915 RPS) to cut GPU drain on battery. 0 = unlimited.", gpu))
+        self.w["gpu_max_mhz"] = gpu
+
+        gov = QComboBox()
+        for val, txt in _GOVS:
+            gov.addItem(txt, val)
+        gov.activated.connect(lambda i, k=key: page.commit(k, "governor", gov.itemData(i)))
+        self.add(Row("CPU governor", "Scaling governor, or leave the system default.", gov))
+        self.w["governor"] = gov
+
+        cores = QComboBox()
+        for val, txt in _CORES:
+            cores.addItem(txt, val)
+        cores.activated.connect(lambda i, k=key: self._cores_chosen(cores.itemData(i)))
+        self.add(Row("CPU cores", "Which logical cores stay online in this profile.", cores))
+        self.w["cores"] = cores
+
+        self.core_grid = QGridLayout()
+        self.core_grid.setSpacing(6)
+        self.core_holder = QWidget()
+        self.core_holder.setLayout(self.core_grid)
+        self.core_holder.setVisible(False)
+        self.add(self.core_holder)
+        self._core_boxes = {}
+
+        apply_btn = button("Apply now", on_click=lambda k=key: page.apply_profile(k))
+        row = QHBoxLayout(); row.addWidget(apply_btn); row.addStretch(1)
+        self.add_layout(row)
+
+    def _cores_chosen(self, val):
+        if val == "custom":
+            self._build_core_grid()
+            self.core_holder.setVisible(True)
+            self.page.queue(self.key, "cores", self._cores_string())
+        else:
+            self.core_holder.setVisible(False)
+            self.page.commit(self.key, "cores", val)
+
+    def _build_core_grid(self):
+        online = (self.page.state or {}).get("topology", {}).get("online", [])
+        while self.core_grid.count():
+            it = self.core_grid.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        self._core_boxes = {}
+        for i, cpu in enumerate(online):
+            cb = QCheckBox(str(cpu))
+            cb.setChecked(True)
+            cb.toggled.connect(lambda _c, k=self.key: self.page.queue(k, "cores", self._cores_string()))
+            self.core_grid.addWidget(cb, i // 6, i % 6)
+            self._core_boxes[cpu] = cb
+
+    def _cores_string(self):
+        on = [str(c) for c, cb in self._core_boxes.items() if cb.isChecked()]
+        return ",".join(on) if on else "all"
+
+    def render(self, prof, topology):
+        self._loading = True
+        try:
+            if self._title is not None:
+                self._title.setText(prof.get("label", self.key))
+            self.summary.setText(self._summary(prof))
+            w = self.w
+            w["fan_mode"].setCurrentIndex(max(0, [v for v, _ in _FAN_MODES].index(prof.get("fan_mode", "auto"))))
+            w["turbo"].setCurrentIndex(max(0, [v for v, _ in _TURBO].index(prof.get("turbo"))))
+            w["pl1_w"].setValue(int(prof.get("pl1_w") or 0))
+            w["pl2_w"].setValue(int(prof.get("pl2_w") or 0))
+            w["gpu_max_mhz"].setValue(int(prof.get("gpu_max_mhz") or 0))
+            w["governor"].setCurrentIndex(max(0, [v for v, _ in _GOVS].index(prof.get("governor"))))
+            cores = prof.get("cores") or "all"
+            if cores in ("all", "p", "e"):
+                w["cores"].setCurrentIndex([v for v, _ in _CORES].index(cores))
+                self.core_holder.setVisible(False)
+            else:
+                w["cores"].setCurrentIndex([v for v, _ in _CORES].index("custom"))
+                self._build_core_grid()
+                self.core_holder.setVisible(True)
+                on = set(str(x) for x in str(cores).split(","))
+                for cpu, cb in self._core_boxes.items():
+                    cb.blockSignals(True)
+                    cb.setChecked(str(cpu) in on)
+                    cb.blockSignals(False)
+        finally:
+            self._loading = False
+
+    def _summary(self, p):
+        bits = [f"fan {p.get('fan_mode', 'auto')}"]
+        t = p.get("turbo")
+        bits.append(f"turbo {'on' if t else 'off' if t is False else 'auto'}")
+        if p.get("pl1_w"):
+            bits.append(f"PL1 {p['pl1_w']:g}W")
+        if p.get("pl2_w"):
+            bits.append(f"PL2 {p['pl2_w']:g}W")
+        if p.get("gpu_max_mhz"):
+            bits.append(f"GPU <= {p['gpu_max_mhz']}MHz")
+        if p.get("governor"):
+            bits.append(p["governor"])
+        bits.append(f"cores {p.get('cores') or 'all'}")
+        return "  ·  ".join(bits)
+
+
+class PowerProfilesPage(Page):
+    key, title = "power", "Power Profiles"
+    subtitle = ("Bundle fan, CPU, GPU and power limits into named profiles, then choose which one runs on "
+                "battery and which runs on power.")
+
+    def build(self):
+        self.state = None
+        self._loading = False
+        self._pending = {}
+        self._timer = QTimer(self); self._timer.setSingleShot(True); self._timer.setInterval(500)
+        self._timer.timeout.connect(self._flush)
+
+        self.status = label("", "muted")
+        self.body.addWidget(self.status)
+
+        card = Card("Power source")
+        self.auto = Toggle()
+        self.auto.toggled.connect(self._auto_toggled)
+        card.add(Row("Switch automatically", "Apply the assigned profile when the power source changes.", self.auto))
+        self.batt = QComboBox(); self.batt.activated.connect(self._assign_changed)
+        self.ac = QComboBox(); self.ac.activated.connect(self._assign_changed)
+        card.add(Row("On battery", "", self.batt))
+        card.add(Row("Plugged in", "", self.ac))
+        row = QHBoxLayout()
+        row.addWidget(button("Apply active profile now", on_click=self._apply_active))
+        row.addStretch(1)
+        card.add_layout(row)
+        self.body.addWidget(card)
+
+        self.cards = {}
+        for key in ("battery_saver", "recommended", "better_performance", "best_performance"):
+            card = _ProfileCard(self, key, {})
+            self.cards[key] = card
+            self.body.addWidget(card)
+
+        # Experimental power control: install / uninstall / mode toggle / logs for surface-powerd.
+        sp = Card("Experimental power control (surface-powerd)",
+                  "Install or remove the linux-surface-power daemon (experimental SMF power control).")
+        self.sp_status = label("", "muted")
+        sp.add(self.sp_status)
+        self.sp_mode = Toggle()
+        self.sp_mode.toggled.connect(self._sp_mode_toggled)
+        sp.add(Row("Full control", "Off = log only (dry-run, next to thermald). On = takes over power control.",
+                   self.sp_mode))
+        self.sp_debug = QCheckBox("Collect debug logs (verbose journal for bug reports)")
+        sp.add(self.sp_debug)
+        row2 = QHBoxLayout()
+        row2.addWidget(button("Install", "primary", self._sp_install))
+        row2.addWidget(button("Uninstall", on_click=self._sp_uninstall))
+        row2.addWidget(button("Collect debug logs", on_click=self._sp_logs))
+        row2.addStretch(1)
+        sp.add_layout(row2)
+        self.body.addWidget(sp)
+
+    def on_show(self):
+        self.reload()
+        self._sp_refresh()
+
+    def _sp_refresh(self):
+        self.act("get_surface_power", ok=self._sp_got)
+
+    def _sp_got(self, st):
+        self._sp_state = st
+        mode = st.get("mode")
+        ver = st.get("version") or "?"
+        self.sp_mode.set_silently(mode == "control")
+        if st.get("installed"):
+            self.sp_status.setText(f"Installed ({mode or 'not running'}) - {ver}"
+                                   + (" - debug logging on" if st.get("debug") else ""))
+        else:
+            self.sp_status.setText("Not installed.")
+
+    def _sp_mode_toggled(self, on):
+        mode = "control" if on else "dryrun"
+        st = getattr(self, "_sp_state", {}) or {}
+        if not st.get("installed"):
+            return                      # not installed: the toggle only sets the install mode
+        if on:
+            ok = confirm_risk(self, "Full control mode",
+                              "Full control makes surface-powerd take over power control and conflict with "
+                              "thermald. It writes power limits and fan control directly.",
+                              ["Experimental; may conflict with thermald."], "Switch to full control")
+            if not ok:
+                self.sp_mode.set_silently(False)
+                return
+        self.win.run_job("Switching power mode", "set_surface_power_mode", {"mode": mode},
+                         lambda ok, m: self._sp_refresh())
+
+    def _sp_install(self):
+        mode = "control" if self.sp_mode.isChecked() else "dryrun"
+        debug = self.sp_debug.isChecked()
+        if mode == "control":
+            ok = confirm_risk(self, "Full control mode",
+                              "Full control makes surface-powerd take over power control and conflict with "
+                              "thermald. It writes power limits and fan control directly.",
+                              ["Experimental; may conflict with thermald."], "Install in control mode")
+        else:
+            ok = confirm(self, "Install linux-surface-power",
+                         "Installs the dry-run (log only) daemon; safe, runs next to thermald.", "", "Install")
+        if ok:
+            self.win.run_job("Installing linux-surface-power", "install_surface_power",
+                             {"mode": mode, "debug": debug}, lambda ok, m: self._sp_refresh())
+
+    def _sp_uninstall(self):
+        if confirm(self, "Uninstall linux-surface-power",
+                   "Stops and removes the daemon, its units and the venv.", "", "Uninstall"):
+            self.win.run_job("Uninstalling linux-surface-power", "uninstall_surface_power", {},
+                             lambda ok, m: self._sp_refresh())
+
+    def _sp_logs(self):
+        self.win.run_job("Collecting logs", "surface_power_logs", {"debug": self.sp_debug.isChecked()},
+                         lambda ok, m: self.win.toast(f"Logs saved to {m}" if ok else str(m)))
+
+    def reload(self):
+        self.act("get_power_profiles", ok=self._got)
+
+    def _got(self, st):
+        self.state = st
+        profs = st.get("profiles", {})
+        order = st.get("order") or list(profs)
+        self._loading = True
+        try:
+            for key, card in self.cards.items():
+                if key in profs:
+                    card.render(profs[key], st.get("topology", {}))
+            for cb, key in ((self.batt, "battery"), (self.ac, "ac")):
+                cur = st.get(key)
+                if [cb.itemData(i) for i in range(cb.count())] != order:
+                    cb.clear()
+                    for k in order:
+                        cb.addItem(profs.get(k, {}).get("label", k), k)
+                if not cb.view().isVisible():
+                    cb.blockSignals(True)
+                    cb.setCurrentIndex(max(0, cb.findData(cur)))
+                    cb.blockSignals(False)
+            self.auto.set_silently(bool(st.get("auto")))
+            active = st.get("active")
+            src = "battery" if st.get("on_battery") else "AC"
+            self.status.setText(f"Now on {src}; active profile: {profs.get(active, {}).get('label', active or '-')}.")
+        finally:
+            self._loading = False
+
+    def queue(self, key, field, value):
+        if self._loading:
+            return
+        self._pending.setdefault(key, {})[field] = value
+        self._timer.start()
+
+    def commit(self, key, field, value):
+        if self._loading:
+            return
+        self._pending.setdefault(key, {})[field] = value
+        self._flush()
+
+    def _flush(self):
+        pending, self._pending = self._pending, {}
+        for key, changes in pending.items():
+            if changes:
+                self.act("update_power_profile", {"key": key, "changes": changes})
+
+    def _assign_changed(self):
+        self.act("set_power_assignment", {"battery": self.batt.currentData(), "ac": self.ac.currentData()})
+
+    def _auto_toggled(self, on):
+        self.act("set_power_assignment", {"auto": bool(on)})
+
+    def apply_profile(self, key):
+        self.act("apply_power_profile", {"key": key})
+
+    def _apply_active(self):
+        key = (self.state or {}).get("active")
+        if key:
+            self.act("apply_power_profile", {"key": key})
+
+    def update_state(self, st):
+        pass
+
+
+# ------------------------------------------------------------------------------------------ power & sleep
 
 
 class PowerPage(Page):

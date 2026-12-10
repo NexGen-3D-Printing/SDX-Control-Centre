@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.3
+
+- New **Power Profiles** page (sidebar, under System test): four named profiles (Battery Saver,
+  Recommended, Better Performance, Best Performance), each bundling fan mode, turbo, PL1/PL2 power
+  limits, GPU max clock, CPU governor and per-core onlining, with a battery / plugged-in selector,
+  automatic switching on power-source change, and per-profile Apply.
+- The Performance & Thermals platform-profile choice now applies the matching power-profile bundle,
+  and automatic switching applies the bundle when the power source changes.
+- New hardware control paths: SAM fan control over the ssam debug device (standby / normal / profile /
+  noise limit), Intel iGPU RPS clock clamp, RAPL PL1/PL2 limits, turbo (intel_pstate) and per-core
+  onlining, all applied per profile and degrading gracefully where the hardware lacks a control.
+- New **surface-powerd** controls on the Power Profiles page: install / uninstall the
+  linux-surface-power daemon, a log-only (dry-run) vs full-control toggle, and a debug-log bundle for bug reports.
+
 ## 1.0.2
 
 - Moved Secure Boot key installation from Software & Updates into **Fixes** as an applicable fix for systems where it is needed.
